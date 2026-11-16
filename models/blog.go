@@ -26,6 +26,9 @@ const (
 	BlogAIProviderClaude  BlogAIProvider = "claude" // default
 	BlogAIProviderGemini  BlogAIProvider = "gemini"
 	BlogAIProviderMistral BlogAIProvider = "mistral"
+	// BlogAIProviderClaudeCLI runs Claude Code headless on the server, billed
+	// to a Claude subscription. Only suggestion analysis supports it.
+	BlogAIProviderClaudeCLI BlogAIProvider = "claude-cli"
 )
 
 // BlogConfig stores per-project settings for the blog generation pipeline.

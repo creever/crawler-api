@@ -55,6 +55,8 @@ func (p *Processor) suggestionAI(ctx context.Context, projectOID bson.ObjectID) 
 			return p.callMistralAPI(ctx, apiKey, model, system, user, maxTokens)
 		case models.BlogAIProviderGemini:
 			return p.callGeminiTextAPI(ctx, apiKey, system, user)
+		case models.BlogAIProviderClaudeCLI:
+			return p.callClaudeCLI(ctx, apiKey, model, system, user)
 		default:
 			return p.callClaudeAPI(ctx, apiKey, model, system, user, maxTokens)
 		}

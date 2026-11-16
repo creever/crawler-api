@@ -20,6 +20,8 @@ var AvailableModels = map[string][]string{
 	"claude":  {"claude-sonnet-4-6", "claude-opus-4-1", "claude-haiku-4-5"},
 	"mistral": {"mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"},
 	"gemini":  {"gemini-2.0-flash", "gemini-2.5-pro"},
+	// Claude Code CLI aliases; each resolves to the newest model of its tier.
+	"claude-cli": {"sonnet", "opus", "haiku"},
 }
 
 // DefaultModel returns the default model for a provider.
@@ -129,6 +131,9 @@ func (p *Processor) resolveSuggestionAI(ctx context.Context, projectOID bson.Obj
 	if provider == "" {
 		provider = models.BlogAIProviderClaude
 	}
+	if provider == models.BlogAIProviderClaudeCLI {
+		return p.resolveClaudeCLI(ctx)
+	}
 
 	key := ""
 	// Project blog config key first.
@@ -166,4 +171,37 @@ func (p *Processor) resolveSuggestionAI(ctx context.Context, projectOID bson.Obj
 		model = DefaultModel(string(provider))
 	}
 	return provider, key, model, nil
+}
+
+// resolveClaudeCLI reads the subscription token from the "claude_cli_token"
+// setting. It may be empty: the CLI then uses CLAUDE_CODE_OAUTH_TOKEN or the
+// login of the server's environment. A blog config's model belongs to another
+// provider, so only the global "ai_model" setting chooses the model.
+func (p *Processor) resolveClaudeCLI(ctx context.Context) (models.BlogAIProvider, string, string, error) {
+	provider := models.BlogAIProviderClaudeCLI
+	token := ""
+	var ts models.Setting
+	if err := p.db.Collection("settings").FindOne(ctx, bson.M{"key": "claude_cli_token"}).Decode(&ts); err == nil {
+		token = strings.TrimSpace(ts.Value)
+	}
+	model := ""
+	var ms models.Setting
+	if err := p.db.Collection("settings").FindOne(ctx, bson.M{"key": "ai_model"}).Decode(&ms); err == nil {
+		model = strings.TrimSpace(ms.Value)
+	}
+	if !isClaudeCLIModel(model) {
+		model = DefaultModel(string(provider))
+	}
+	return provider, token, model, nil
+}
+
+// isClaudeCLIModel reports whether the CLI accepts the model: an alias such as
+// "sonnet" or a full Claude model ID.
+func isClaudeCLIModel(model string) bool {
+	for _, m := range AvailableModels[string(models.BlogAIProviderClaudeCLI)] {
+		if model == m {
+			return true
+		}
+	}
+	return strings.HasPrefix(model, "claude-")
 }
