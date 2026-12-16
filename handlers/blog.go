@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -10,9 +11,84 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/creever/crawler-api/middleware"
 	"github.com/creever/crawler-api/models"
 	"github.com/creever/crawler-api/worker"
 )
+
+// scopeToOwner narrows a blog_configs or blog_posts filter to the projects the
+// caller owns. Admins see everything.
+func scopeToOwner(ctx context.Context, c *gin.Context, db *mongo.Database, filter bson.M) error {
+	if middleware.IsAdmin(c) {
+		return nil
+	}
+	cursor, err := db.Collection("projects").Find(ctx, ownerFilter(c), options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return err
+	}
+	var projects []struct {
+		ID bson.ObjectID `bson:"_id"`
+	}
+	if err = cursor.All(ctx, &projects); err != nil {
+		return err
+	}
+	ids := make(bson.A, 0, len(projects))
+	for _, p := range projects {
+		ids = append(ids, p.ID)
+	}
+	owned := bson.M{"$in": ids}
+	if requested, ok := filter["project_id"]; ok {
+		owned["$eq"] = requested
+	}
+	filter["project_id"] = owned
+	return nil
+}
+
+// blogSecrets returns the fields of a config that are never sent back.
+func blogSecrets(cfg *models.BlogConfig) map[string]*string {
+	return map[string]*string{
+		"gemini_api_key":             &cfg.GeminiAPIKey,
+		"anthropic_api_key":          &cfg.AnthropicAPIKey,
+		"mistral_api_key":            &cfg.MistralAPIKey,
+		"publish_api_key":            &cfg.PublishAPIKey,
+		"search_console_credentials": &cfg.SearchConsoleCredentials,
+	}
+}
+
+// maskBlogConfig hides stored secrets: they can be replaced, never read back.
+func maskBlogConfig(cfg *models.BlogConfig) {
+	for _, v := range blogSecrets(cfg) {
+		if *v != "" {
+			*v = settingMask
+		}
+	}
+}
+
+// blogConfigFields are the fields an update may change.
+var blogConfigFields = []string{
+	"active", "gemini_api_key", "anthropic_api_key", "mistral_api_key", "ai_model", "writing_provider",
+	"publish_endpoint", "publish_api_key", "publish_header", "default_language", "default_tone",
+	"default_word_count", "seed_keywords", "schedule_hours", "search_console_property_url",
+	"search_console_credentials",
+}
+
+// blogConfigUpdate keeps the known fields of an update. A secret that comes
+// back masked was not changed, so the stored one stays.
+func blogConfigUpdate(body map[string]interface{}) bson.M {
+	secrets := blogSecrets(&models.BlogConfig{})
+	set := bson.M{}
+	for _, k := range blogConfigFields {
+		v, ok := body[k]
+		if !ok {
+			continue
+		}
+		if _, secret := secrets[k]; secret && v == settingMask {
+			continue
+		}
+		set[k] = v
+	}
+	return set
+}
 
 // ---------------------------------------------------------------------------
 // BlogConfigHandler
@@ -43,6 +119,16 @@ func (h *BlogConfigHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	var project struct{}
+	if err := h.db.Collection("projects").FindOne(c.Request.Context(), gscProjectFilter(c, cfg.ProjectID)).Decode(&project); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "project not found"})
+		return
+	}
+	for _, v := range blogSecrets(&cfg) {
+		if *v == settingMask {
+			*v = ""
+		}
+	}
 	now := time.Now().UTC()
 	cfg.ID = bson.NewObjectID()
 	cfg.CreatedAt = now
@@ -61,6 +147,7 @@ func (h *BlogConfigHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	maskBlogConfig(&cfg)
 	c.JSON(http.StatusCreated, cfg)
 }
 
@@ -81,6 +168,10 @@ func (h *BlogConfigHandler) List(c *gin.Context) {
 		filter["project_id"] = oid
 	}
 
+	if err := scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
 	cursor, err := h.col().Find(c.Request.Context(), filter, options.Find().SetSort(bson.M{"created_at": -1}))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -92,6 +183,9 @@ func (h *BlogConfigHandler) List(c *gin.Context) {
 	if err = cursor.All(c.Request.Context(), &configs); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	for i := range configs {
+		maskBlogConfig(&configs[i])
 	}
 	c.JSON(http.StatusOK, configs)
 }
@@ -108,11 +202,17 @@ func (h *BlogConfigHandler) Get(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
+	filter := bson.M{"_id": oid}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
 	var cfg models.BlogConfig
-	if err = h.col().FindOne(c.Request.Context(), bson.M{"_id": oid}).Decode(&cfg); err != nil {
+	if err = h.col().FindOne(c.Request.Context(), filter).Decode(&cfg); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "blog config not found"})
 		return
 	}
+	maskBlogConfig(&cfg)
 	c.JSON(http.StatusOK, cfg)
 }
 
@@ -135,15 +235,17 @@ func (h *BlogConfigHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	body["updated_at"] = time.Now().UTC()
-	delete(body, "_id")
-	delete(body, "id")
-	delete(body, "created_at")
-	// A config must never move between projects via update — that silently
-	// "deletes" it from the old project.
-	delete(body, "project_id")
+	// project_id is not among the fields: a config must never move between
+	// projects via update — that silently "deletes" it from the old project.
+	set := blogConfigUpdate(body)
+	set["updated_at"] = time.Now().UTC()
 
-	res, err := h.col().UpdateOne(c.Request.Context(), bson.M{"_id": oid}, bson.M{"$set": body})
+	filter := bson.M{"_id": oid}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
+	res, err := h.col().UpdateOne(c.Request.Context(), filter, bson.M{"$set": set})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -158,6 +260,7 @@ func (h *BlogConfigHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	maskBlogConfig(&updated)
 	c.JSON(http.StatusOK, updated)
 }
 
@@ -172,7 +275,12 @@ func (h *BlogConfigHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	res, err := h.col().DeleteOne(c.Request.Context(), bson.M{"_id": oid})
+	filter := bson.M{"_id": oid}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
+	res, err := h.col().DeleteOne(c.Request.Context(), filter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -229,8 +337,13 @@ func (h *BlogPostHandler) Trigger(c *gin.Context) {
 		return
 	}
 
+	filter := bson.M{"_id": configOID}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
 	var cfg models.BlogConfig
-	if err = h.db.Collection("blog_configs").FindOne(c.Request.Context(), bson.M{"_id": configOID}).Decode(&cfg); err != nil {
+	if err = h.db.Collection("blog_configs").FindOne(c.Request.Context(), filter).Decode(&cfg); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "blog config not found"})
 		return
 	}
@@ -314,6 +427,10 @@ func (h *BlogPostHandler) List(c *gin.Context) {
 		filter["status"] = models.BlogPostStatus(s)
 	}
 
+	if err := scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
 	cursor, err := h.col().Find(c.Request.Context(), filter, options.Find().SetSort(bson.M{"created_at": -1}))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -341,8 +458,13 @@ func (h *BlogPostHandler) Get(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
+	filter := bson.M{"_id": oid}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
 	var post models.BlogPost
-	if err = h.col().FindOne(c.Request.Context(), bson.M{"_id": oid}).Decode(&post); err != nil {
+	if err = h.col().FindOne(c.Request.Context(), filter).Decode(&post); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "blog post not found"})
 		return
 	}
@@ -360,7 +482,12 @@ func (h *BlogPostHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	res, err := h.col().DeleteOne(c.Request.Context(), bson.M{"_id": oid})
+	filter := bson.M{"_id": oid}
+	if err = scopeToOwner(c.Request.Context(), c, h.db, filter); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check access"})
+		return
+	}
+	res, err := h.col().DeleteOne(c.Request.Context(), filter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

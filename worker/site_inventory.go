@@ -234,7 +234,7 @@ func (p *Processor) fetchBytes(ctx context.Context, rawURL string, limit int64) 
 	if err != nil {
 		return nil, 0, err
 	}
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.siteClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}

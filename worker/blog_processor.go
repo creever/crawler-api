@@ -585,7 +585,7 @@ func (p *Processor) publishDraft(ctx context.Context, cfg models.BlogConfig, tit
 		req.Header.Set(cfg.PublishHeader, cfg.PublishAPIKey)
 	}
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.siteClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("publish request: %w", err)
 	}

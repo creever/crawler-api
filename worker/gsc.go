@@ -105,7 +105,7 @@ func (p *Processor) googleAccessToken(ctx context.Context, sa serviceAccountKey,
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.siteClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("token request: %w", err)
 	}

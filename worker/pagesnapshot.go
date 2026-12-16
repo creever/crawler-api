@@ -1195,7 +1195,7 @@ func (p *Processor) siteCrawlDelay(ctx context.Context, siteURL string) time.Dur
 	if err != nil {
 		return defaultCrawlDelay
 	}
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.siteClient.Do(req)
 	if err != nil {
 		return defaultCrawlDelay
 	}

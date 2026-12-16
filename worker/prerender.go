@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,7 +44,9 @@ func LookupCache(ctx context.Context, db *mongo.Database, projectID bson.ObjectI
 	err := db.Collection("cache_entries").FindOne(ctx, bson.M{
 		"project_id": projectID,
 		"key":        CacheKey(rawURL),
-		"$or":        bson.A{bson.M{"full_html": bson.M{"$ne": ""}}, bson.M{"status_code": bson.M{"$gte": 400}}},
+		// Server errors are not stored; older ones that were are skipped.
+		"status_code": bson.M{"$not": bson.M{"$gte": 500}},
+		"$or":         bson.A{bson.M{"full_html": bson.M{"$ne": ""}}, bson.M{"status_code": bson.M{"$gte": 400}}},
 	}).Decode(&entry)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, nil
@@ -98,6 +102,10 @@ func (p *Processor) renderAndStore(ctx context.Context, project *models.Project,
 	page, err := p.fetchPage(ctx, rawURL, useJS)
 	if err != nil {
 		return nil, err
+	}
+	if status := botStatus(page); status >= 500 {
+		// A passing error must not replace a good copy or be served for a day.
+		return &models.CacheEntry{ProjectID: project.ID, URL: rawURL, FullHTML: botHTML(page, useJS), StatusCode: status}, nil
 	}
 	return p.storeRender(ctx, project.ID, rawURL, page, useJS, source, time.Now().UTC())
 }
@@ -175,10 +183,40 @@ func preloadsScript(attrs map[string]string) bool {
 	return rel == "modulepreload" || (rel == "preload" && strings.EqualFold(attrs["as"], "script"))
 }
 
+// botStatus is the status bots should see. A single-page app answers 200 for
+// every address and names the real status in <meta name="prerender-status-code">.
+// Only error codes are taken from it, and only from the page's head.
+func botStatus(page *renderedPage) int {
+	if page.Status != http.StatusOK {
+		return page.Status
+	}
+	z := html.NewTokenizer(strings.NewReader(page.HTML))
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return page.Status
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, _ := z.TagName()
+			switch string(name) {
+			case "body":
+				return page.Status
+			case "meta":
+				attrs := tagAttrs(z)
+				if !strings.EqualFold(attrs["name"], "prerender-status-code") {
+					continue
+				}
+				if code, err := strconv.Atoi(strings.TrimSpace(attrs["content"])); err == nil && code >= 400 && code < 600 {
+					return code
+				}
+			}
+		}
+	}
+}
+
 // cacheFields are what a render writes to its cache entry.
 func cacheFields(page *renderedPage, htmlBody, rawURL, source string, now time.Time) bson.M {
 	return bson.M{
-		"url": rawURL, "full_html": htmlBody, "status_code": page.Status, "final_url": page.FinalURL,
+		"url": rawURL, "full_html": htmlBody, "status_code": botStatus(page), "final_url": page.FinalURL,
 		"redirects": page.Redirects, "render_ms": page.RenderMs, "html_bytes": len(htmlBody), "source": source,
 		"cached_at": now, "expires_at": now.Add(cacheFreshFor), "purge_at": now.Add(cacheKeepFor),
 	}
@@ -201,7 +239,7 @@ func (p *Processor) storeRender(ctx context.Context, projectID bson.ObjectID, ra
 // refreshCachedRender stores a JavaScript render the site crawl made anyway,
 // for a page bots already ask for. It costs no render of its own.
 func (p *Processor) refreshCachedRender(ctx context.Context, projectID bson.ObjectID, rawURL string, page *renderedPage) {
-	if page.Status >= 500 || page.HTML == "" {
+	if botStatus(page) >= 500 || page.HTML == "" {
 		return
 	}
 	_, err := p.db.Collection("cache_entries").UpdateOne(ctx,
@@ -259,7 +297,7 @@ func topImpressionKeys(impressions map[string]float64, n int) map[string]bool {
 // warmCache stores a JavaScript render the crawl made anyway. Server errors
 // and empty answers are not worth serving.
 func (p *Processor) warmCache(ctx context.Context, projectID bson.ObjectID, rawURL string, page *renderedPage) {
-	if page.Status >= 400 || page.HTML == "" {
+	if botStatus(page) >= 400 || page.HTML == "" {
 		return
 	}
 	if _, err := p.storeRender(ctx, projectID, rawURL, page, true, models.CacheSourceWarm, time.Now().UTC()); err != nil {

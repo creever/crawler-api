@@ -12,6 +12,7 @@ import (
 
 	"github.com/creever/crawler-api/middleware"
 	"github.com/creever/crawler-api/models"
+	"github.com/creever/crawler-api/netguard"
 )
 
 // ProjectHandler holds dependencies for project endpoints
@@ -138,6 +139,11 @@ func (h *ProjectHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if err := netguard.CheckSiteURL(c.Request.Context(), project.URL); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	now := time.Now().UTC()
 	project.ID = bson.NewObjectID()
 	project.OwnerID = middleware.GetUserID(c)
@@ -175,6 +181,13 @@ func (h *ProjectHandler) Update(c *gin.Context) {
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+
+	if input.URL != "" {
+		if err := netguard.CheckSiteURL(c.Request.Context(), input.URL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

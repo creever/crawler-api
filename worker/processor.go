@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/creever/crawler-api/models"
+	"github.com/creever/crawler-api/netguard"
 )
 
 // Processor holds the dependencies needed to execute crawl tasks.
@@ -23,6 +24,8 @@ type Processor struct {
 	logger      *zap.Logger
 	crawlerAddr string
 	httpClient  *http.Client
+	// siteClient fetches customer-supplied addresses: public ones only.
+	siteClient  *http.Client
 	asynqClient *asynq.Client
 }
 
@@ -35,6 +38,7 @@ func NewProcessor(db *mongo.Database, logger *zap.Logger, crawlerAddr string, as
 		logger:      logger,
 		crawlerAddr: crawlerAddr,
 		httpClient:  &http.Client{Timeout: 60 * time.Second},
+		siteClient:  &http.Client{Timeout: 60 * time.Second, Transport: netguard.Transport()},
 		asynqClient: asynqClient,
 	}
 }

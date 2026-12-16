@@ -96,3 +96,14 @@ go run .
 ├── Dockerfile
 └── docker-compose.yml
 ```
+
+## Customer addresses
+
+Sites are customer-supplied, so every request to one goes through `netguard`:
+only public IP addresses are reached, also after a redirect. To work against a
+site on your own machine or Docker network, set `NETGUARD_ALLOW_PRIVATE=1` for
+both this service and the crawler. Never set it in production.
+
+A rendered page can name its real status in
+`<meta name="prerender-status-code" content="404">`. It is returned in the
+`X-Prerender-Status` header; pages with a 5xx status are not cached.
